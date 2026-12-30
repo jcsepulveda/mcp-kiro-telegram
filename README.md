@@ -64,7 +64,7 @@ The server communicates over stdin/stdout using the MCP JSON-RPC protocol.
 
 ### `enviar_notificacion`
 
-Sends a plain text message to the configured Telegram chat.
+Sends a richly formatted message (supporting Markdown and Telegram HTML natively) to the configured Telegram chat.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

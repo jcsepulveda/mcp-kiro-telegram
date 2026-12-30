@@ -3,13 +3,119 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import html
+import os
+import re
 import sys
 import time
 
 import dotenv
 from fastmcp import FastMCP
 import httpx
-import os
+
+
+_TELEGRAM_ALLOWED_TAG_RE = re.compile(
+    r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler|a)"
+    r"(?:\s+[^<>]*)?>",
+    re.IGNORECASE,
+)
+_FENCED_CODE_RE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\n(.*?)```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+_HTML_ENTITY_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|#\d+|#x[0-9a-fA-F]+);)")
+
+
+def _escape_html_preserving_entities(text: str) -> str:
+    """Escape &, <, > for Telegram HTML without double-escaping valid entities."""
+    text = _HTML_ENTITY_RE.sub("&amp;", text)
+    return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _format_blockquotes(text: str) -> str:
+    """Group consecutive '>' (escaped as '&gt;') lines into <blockquote> blocks."""
+    lines = text.split("\n")
+    out: list[str] = []
+    quote_buf: list[str] = []
+
+    def flush_quote():
+        if quote_buf:
+            out.append("<blockquote>" + "\n".join(quote_buf) + "</blockquote>")
+            quote_buf.clear()
+
+    for line in lines:
+        m = re.match(r"^[ \t]*&gt;[ \t]?(.*)$", line)
+        if m:
+            quote_buf.append(m.group(1))
+        else:
+            flush_quote()
+            out.append(line)
+    flush_quote()
+    return "\n".join(out)
+
+
+def format_telegram_html(text: str) -> str:
+    """Convert Markdown and/or Telegram HTML into valid Telegram HTML.
+
+    Preserves explicit Telegram HTML tags (<b>, <i>, <code>, <pre>, <a>,
+    <blockquote>, etc.), converts common Markdown syntax (**bold**, *italic*,
+    `code`, ```blocks```, [links](url), # headings, > blockquotes, - lists),
+    and escapes stray &, <, > characters without breaking snake_case names.
+    """
+    placeholders: list[str] = []
+
+    def stash(value: str) -> str:
+        token = f"\x00TGPH{len(placeholders)}\x00"
+        placeholders.append(value)
+        return token
+
+    def replace_fenced(m: re.Match[str]) -> str:
+        lang = m.group(1)
+        body = html.escape(m.group(2).rstrip("\n"), quote=False)
+        if lang:
+            return stash(f'<pre><code class="language-{lang}">{body}</code></pre>')
+        return stash(f"<pre>{body}</pre>")
+
+    def replace_inline_code(m: re.Match[str]) -> str:
+        body = html.escape(m.group(1), quote=False)
+        return stash(f"<code>{body}</code>")
+
+    def replace_html_tag(m: re.Match[str]) -> str:
+        return stash(m.group(0))
+
+    # 1. Protect fenced and inline code first so their contents stay literal.
+    result = _FENCED_CODE_RE.sub(replace_fenced, text)
+    result = _INLINE_CODE_RE.sub(replace_inline_code, result)
+
+    # 2. Protect existing Telegram-compatible HTML tags.
+    result = _TELEGRAM_ALLOWED_TAG_RE.sub(replace_html_tag, result)
+
+    # 3. Escape remaining &, <, > outside protected tags/code.
+    result = _escape_html_preserving_entities(result)
+
+    # 4. Protect Markdown links before emphasis so URLs with * or _ stay intact.
+    def replace_md_link(m: re.Match[str]) -> str:
+        label = m.group(1)
+        url = m.group(2).replace('"', "%22")
+        return stash(f'<a href="{url}">{label}</a>')
+
+    result = _MD_LINK_RE.sub(replace_md_link, result)
+
+    # 5. Block-level Markdown constructs.
+    result = _format_blockquotes(result)
+    result = re.sub(r"^[ \t]*([-*_])\1{2,}[ \t]*$", "────────────────────", result, flags=re.MULTILINE)
+    result = re.sub(r"^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*$", r"<b>\1</b>", result, flags=re.MULTILINE)
+    result = re.sub(r"^([ \t]*)[-*][ \t]+", r"\1• ", result, flags=re.MULTILINE)
+
+    # 6. Inline Markdown emphasis (without touching snake_case or __dunder__ names).
+    result = re.sub(r"~~(.+?)~~", r"<s>\1</s>", result)
+    result = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", result)
+    result = re.sub(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", result)
+
+    # 7. Restore stashed fragments (in reverse order in case of nested stashes).
+    for idx in range(len(placeholders) - 1, -1, -1):
+        result = result.replace(f"\x00TGPH{idx}\x00", placeholders[idx])
+
+    return result
 
 
 @dataclass
@@ -113,7 +219,11 @@ class TelegramClient:
         return response.json().get("result", {})
 
     async def send_message(self, text: str, reply_markup: dict | None = None) -> dict:
-        """Send a message to the configured chat.
+        """Send a richly formatted message to the configured chat.
+
+        Converts Markdown/HTML input to Telegram HTML and sends with
+        parse_mode="HTML". Falls back to plain text only if Telegram rejects
+        entity parsing (HTTP 400).
 
         Args:
             text: The message text to send.
@@ -126,15 +236,42 @@ class TelegramClient:
             RuntimeError: On API errors (with status code and description)
                 or network errors.
         """
+        formatted = format_telegram_html(text)
         payload: dict = {
             "chat_id": self._chat_id,
-            "text": text,
+            "text": formatted,
+            "parse_mode": "HTML",
         }
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
 
+        response = await self._post_send_message(payload)
+
+        if response.status_code == 400:
+            data = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+            description = data.get("description", "")
+            if "can't parse entities" in description.lower():
+                fallback_payload: dict = {
+                    "chat_id": self._chat_id,
+                    "text": text,
+                }
+                if reply_markup is not None:
+                    fallback_payload["reply_markup"] = reply_markup
+                response = await self._post_send_message(fallback_payload)
+
+        if response.status_code != 200:
+            data = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+            description = data.get("description", "unknown error")
+            raise RuntimeError(
+                f"Telegram API returned {response.status_code}: {description}"
+            )
+
+        return response.json().get("result", {})
+
+    async def _post_send_message(self, payload: dict) -> httpx.Response:
+        """Execute POST /sendMessage with standard network error handling."""
         try:
-            response = await self._client.post("/sendMessage", json=payload)
+            return await self._client.post("/sendMessage", json=payload)
         except httpx.ConnectError as exc:
             raise RuntimeError(
                 "Could not connect to Telegram API: connection failed"
@@ -147,15 +284,6 @@ class TelegramClient:
             raise RuntimeError(
                 f"Could not connect to Telegram API: {exc}"
             ) from exc
-
-        if response.status_code != 200:
-            data = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
-            description = data.get("description", "unknown error")
-            raise RuntimeError(
-                f"Telegram API returned {response.status_code}: {description}"
-            )
-
-        return response.json().get("result", {})
 
     async def get_updates(self, offset: int, timeout: int, allowed_updates: list[str]) -> list[dict]:
         """Long-poll for updates from Telegram.
@@ -404,10 +532,15 @@ mcp = FastMCP("kiro-telegram", lifespan=lifespan)
 
 @mcp.tool()
 async def enviar_notificacion(mensaje: str) -> str:
-    """Sends a notification message to the configured Telegram chat.
+    """Sends a richly formatted notification message to the configured Telegram chat.
+
+    Supports Markdown (**bold**, *italic*, `code`, ```blocks```, [links](url),
+    # headings, > quotes, - lists, ~~strike~~) and Telegram HTML tags (<b>, <i>,
+    <code>, <pre>, <a>, <blockquote>, <tg-spoiler>) natively. Underscores in
+    identifiers and paths (snake_case, __init__.py) are preserved safely.
 
     Args:
-        mensaje: Message text (1-4096 characters)
+        mensaje: Message text with optional Markdown or Telegram HTML (1-4096 characters)
 
     Returns:
         Success or error message string.
@@ -435,10 +568,13 @@ async def solicitar_confirmacion(
 ) -> str:
     """Sends an interactive confirmation with inline keyboard buttons.
 
-    Blocks until a user presses a button or the timeout elapses.
+    Blocks until a user presses a button or the timeout elapses. Supports
+    Markdown and Telegram HTML formatting natively in `mensaje` (bold, italic,
+    code, links, blockquotes, lists); underscores in paths/identifiers are
+    preserved safely.
 
     Args:
-        mensaje: Prompt message to display
+        mensaje: Prompt message to display (supports Markdown and Telegram HTML)
         opciones: List of button labels (1-10 items)
         timeout: Seconds to wait for response (10-600, default 300)
 
@@ -482,10 +618,13 @@ async def solicitar_input_texto(
 ) -> str:
     """Sends a question via Telegram and waits for a free-text reply.
 
-    Blocks until the user sends a text message or the timeout elapses.
+    Blocks until the user sends a text message or the timeout elapses. Supports
+    Markdown and Telegram HTML formatting natively in `mensaje` (bold, italic,
+    code, links, blockquotes, lists); underscores in paths/identifiers are
+    preserved safely.
 
     Args:
-        mensaje: Question or prompt to display (1-4096 characters)
+        mensaje: Question or prompt to display, with Markdown or Telegram HTML (1-4096 characters)
         timeout: Seconds to wait for response (10-600, default 300)
 
     Returns:
